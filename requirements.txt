@@ -1,0 +1,53 @@
+# 个人金融策略回测工具依赖（适配 Python 3.10，Django 3.2.25 不变）
+# 禁止升级 Django 大版本，禁止替换 backtrader / vectorbt
+
+# --- Web 框架 ---
+Django==3.2.25
+gunicorn==21.2.0
+asgiref==3.5.2
+sqlparse==0.4.4
+pytz==2022.7.1
+
+# --- 生产部署（Docker Compose 用；本地 Windows 装了也无副作用）---
+# PostgreSQL 数据库驱动（DJANGO_DB_ENGINE=postgresql 时启用）
+psycopg2-binary==2.9.9
+# Celery 使用 Redis broker 时 kombu 需要的客户端库
+redis==4.5.5
+
+# --- 异步任务（SQLite broker，Windows 依然 --pool=solo）---
+celery==5.2.7
+kombu==5.2.4
+billiard==3.6.4.0
+vine==5.0.0
+# SQLAlchemy 1.4.46 可以在3.10跑，但有废弃警告；不想警告可以升到 1.4.54
+SQLAlchemy==1.4.54
+
+# --- 数据处理（重点改动！）---
+# pandas 1.3.5 不支持 py3.10，最低 pandas 1.4.x，推荐 1.5.3（API和1.3最接近，改动最小）
+pandas==1.5.3
+# numpy 1.21.6 不支持3.10；1.23.5 是和 pandas1.5.3 搭配、兼容性很好的版本
+numpy==1.23.5
+# pyarrow 6.0.1 太老，3.10无预编译包，升级到 10.0.1
+pyarrow==10.0.1
+python-dateutil==2.8.2
+six==1.16.0
+
+# --- 技术指标 ---
+TA-Lib==0.4.24
+
+# --- 行情数据源 ---
+baostock==0.8.9
+tushare==1.2.89
+requests==2.31.0
+# urllib3 1.26.18 可以保留，也可以用 1.26.x 最新版，不要跳2.x（requests 2.31.0 不兼容 urllib3>=2）
+urllib3==1.26.18
+
+# --- 策略沙箱 ---
+RestrictedPython==5.2
+
+# --- 模板与导出 ---
+Jinja2==3.1.2
+MarkupSafe==2.1.3
+reportlab==3.6.12
+# matplotlib 3.5.3 不支持3.10，升级到 3.6.3，接口几乎无差别
+matplotlib==3.6.3

@@ -1,0 +1,16 @@
+# 构建镜像时排除的内容：本机数据、缓存与密钥不进镜像
+.git
+.trae
+.vscode
+__pycache__/
+*.pyc
+*.pyo
+# 本机数据库与消息队列文件（生产用 PostgreSQL）
+db.sqlite3
+celery_broker.sqlite
+# 本机运行时数据（容器内用 named volume）
+media/
+logs/
+staticfiles/
+# 环境变量文件（含密码）
+.env

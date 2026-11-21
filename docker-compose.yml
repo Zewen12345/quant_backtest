@@ -1,0 +1,162 @@
+# 量化回测系统生产编排：PostgreSQL + Redis + Django(gunicorn) + Celery + Nginx
+#
+# 使用方法（在 Linux 服务器上）：
+#   1. cp .env.example .env   并修改其中的密码与域名/IP
+#   2. docker compose up -d --build
+#   3. 浏览器访问 http://服务器IP/（Nginx 监听 80 端口）
+#
+# 数据持久化：pg_data（数据库）/ media_data（行情 Parquet 缓存与导出文件）
+# —— 这两个 named volume 删除容器不会丢数据，请勿执行 docker compose down -v。
+
+services:
+  # ---------- 数据库 ----------
+  # 注：用 postgres:13 而非 16-alpine —— CentOS 7 老内核跑新版 alpine 镜像
+  # 会报 "could not write to file pg_wal: Operation not permitted"（musl 系统调用兼容性）
+  db:
+    image: postgres:13
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: quant_backtest
+      POSTGRES_USER: quant
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U quant -d quant_backtest"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---------- 消息队列（Celery broker）----------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # ---------- Web 应用（gunicorn）----------
+  web:
+    build: .
+    restart: unless-stopped
+    image: quant-backtest:latest
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?请在 .env 中设置 DJANGO_SECRET_KEY}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?请在 .env 中设置 DJANGO_ALLOWED_HOSTS}
+      # 数据库：PostgreSQL（容器内通过服务名 db 访问）
+      DJANGO_DB_ENGINE: postgresql
+      DJANGO_DB_HOST: db
+      DJANGO_DB_PORT: "5432"
+      DJANGO_DB_NAME: quant_backtest
+      DJANGO_DB_USER: quant
+      DJANGO_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      # 任务队列：Redis（替代本地 SQLite broker）
+      CELERY_BROKER_URL: redis://redis:6379/1
+      TZ: Asia/Shanghai
+    volumes:
+      # 媒体目录用 bind mount 直接映射宿主机（行情 Parquet 随项目目录走，
+      # 迁移时解压到 /huice/media 即生效；命名卷首次挂载为空，反而拿不到宿主机文件）
+      - ./media:/app/media
+      - static_data:/app/staticfiles
+      - app_logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 仅内部网络可见，统一由 Nginx 对外提供服务
+
+  # ---------- 后台任务（回测 / 批量拉取）----------
+  celery:
+    image: quant-backtest:latest
+    restart: unless-stopped
+    build: .
+    # Linux 容器用默认 prefork 池；并发 1 与本地 Windows 行为一致，
+    # 内存充裕时可调大 --concurrency（每个并发约多占 300~500MB）
+    # 用 celery.beat.Scheduler（内存、不持久化）替代 PersistentScheduler：
+    # 后者用 Python shelve 存 pickle 文件，在这个环境里 gdbm 会锁死 beat.db
+    # Errno 11 "Resource temporarily unavailable"，导致 Beat banner 后卡死。
+    # 用 while 循环守护 beat：beat 进程异常退出后 5s 自动重启，
+    # 避免"beat 静默挂掉后所有定时任务再也不触发"（11-07 曾发生）。
+    # beat 输出重定向到 /app/logs/beat.log（Django LOGGING 会接管 logging，
+    # 只能靠 shell 重定向落盘），日志级别 INFO 可看 "Sending due task"。
+    command: sh -c 'while true; do python /app/deploy/beat_direct.py >> /app/logs/beat.log 2>&1; echo "[beat] exited code=$?, restart in 5s" >> /app/logs/beat.log; sleep 5; done & celery -A config worker -l info --concurrency=1'
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+      DJANGO_DB_ENGINE: postgresql
+      DJANGO_DB_HOST: db
+      DJANGO_DB_PORT: "5432"
+      DJANGO_DB_NAME: quant_backtest
+      DJANGO_DB_USER: quant
+      DJANGO_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      CELERY_BROKER_URL: redis://redis:6379/1
+      TZ: Asia/Shanghai
+      # 行情批量刷新节流：每只标的之间的间隔秒数（默认 1s，防数据源按 IP 限流）
+      REFRESH_THROTTLE_SECONDS: "1.0"
+      # 定时回测指定策略（不设置则自动用最新活跃策略）：
+      # DAILY_POOL_SELECT_STRATEGY_ID: "4"    # 选股策略（生成股票池用）
+      # DAILY_POOL_BACKTEST_STRATEGY_ID: "4"  # 回测策略
+    volumes:
+      - ./media:/app/media
+      - app_logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ---------- 实时虚拟交易监控（常驻进程，非 Celery task）----------
+  # A 股交易时段自动高频轮询（盘中 3s，休市 60s，非交易日 300s）
+  # 通过 akshare 拉东财实时行情，撮合下单、风控止盈止损
+  market-monitor:
+    image: quant-backtest:latest
+    restart: unless-stopped
+    build: .
+    command: python manage.py market_monitor
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS}
+      DJANGO_DB_ENGINE: postgresql
+      DJANGO_DB_HOST: db
+      DJANGO_DB_PORT: "5432"
+      DJANGO_DB_NAME: quant_backtest
+      DJANGO_DB_USER: quant
+      DJANGO_DB_PASSWORD: ${POSTGRES_PASSWORD}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./media:/app/media
+      - app_logs:/app/logs
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ---------- 反向代理（对外 80 端口，托管静态/媒体文件）----------
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - static_data:/staticfiles:ro
+      - ./media:/media:ro
+    depends_on:
+      - web
+
+volumes:
+  pg_data:
+  redis_data:
+  static_data:
+  app_logs:

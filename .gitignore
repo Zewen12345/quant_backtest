@@ -1,0 +1,21 @@
+# 环境变量（含密码，严禁提交）
+.env
+
+# 本机运行时数据
+db.sqlite3
+celery_broker.sqlite
+media/
+logs/
+staticfiles/
+
+# 临时脚本（排查/部署用）
+_*.py
+!__init__.py
+
+# Python
+__pycache__/
+*.pyc
+
+# 编辑器
+.trae/
+.vscode/
